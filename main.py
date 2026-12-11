@@ -62,6 +62,8 @@ NOTE ON processed_radar_ids:
 """
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -94,6 +96,23 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY) if SUPABASE
 mls_client = RealtyfeedClient()  # reads REALTYFEED_* env vars; no-op if unset
 
 
+def clean_secret(s):
+    """Ignore stray whitespace and wrapping quotes, the usual copy/paste and
+    env-variable-editor artifacts."""
+    return (s or "").strip().strip('"').strip("'").strip()
+
+
+def bearer_token(header):
+    h = (header or "").strip()
+    if h.lower().startswith("bearer "):
+        h = h[7:]
+    return clean_secret(h)
+
+
+def fingerprint(s):
+    return hashlib.sha256(s.encode()).hexdigest()[:8] if s else "-"
+
+
 async def read_webhook(request: Request, secrets, endpoint):
     body = await request.body()
     try:
@@ -103,10 +122,17 @@ async def read_webhook(request: Request, secrets, endpoint):
 
     # Confirmed against a real PropertyRadar webhook: they send the secret
     # as a standard "Authorization: Bearer <secret>" header.
-    secrets = [s for s in secrets if s]
-    if secrets:
-        auth_header = request.headers.get("authorization", "")
-        if auth_header not in {f"Bearer {s}" for s in secrets}:
+    expected = []
+    for s in secrets:
+        c = clean_secret(s)
+        if c and c not in expected:
+            expected.append(c)
+    if expected:
+        got = bearer_token(request.headers.get("authorization", ""))
+        if not any(hmac.compare_digest(got.encode(), e.encode()) for e in expected):
+            # Safe to log: lengths and a short hash fingerprint, never the secret.
+            print(f"[auth] {endpoint} webhook rejected: received len={len(got)} fp={fingerprint(got)}; "
+                  f"expected " + " or ".join(f"len={len(e)} fp={fingerprint(e)}" for e in expected))
             raise HTTPException(status_code=401, detail="Webhook secret did not match")
 
     if not isinstance(payload, dict) or not payload.get("RadarID"):
