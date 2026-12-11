@@ -88,6 +88,11 @@ def test_same_day_reentry_after_real_listing_still_matched():
     s, _ = build_chain(raws, "2025-10-20", "2026-02-05")
     assert s["mls_status"] == "matched" and s["days_on_market"] == 33 + 24
 
+def test_closed_listing_without_on_market_date_does_not_crash():
+    # Regression: a misindented `days_on_market = None` used to raise here
+    s, _ = build_chain([L("1","A",None,close="2026-01-15",olp=1e6,cp=1e6)], PRIOR, LATEST)
+    assert s["mls_status"] == "matched" and s["days_on_market"] is None
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

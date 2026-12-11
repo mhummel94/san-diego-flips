@@ -195,7 +195,7 @@ def normalize_listing(raw):
         "listing_id": raw.get("ListingId"),
         "parcel_number": raw.get("ParcelNumber"),
         "standard_status": raw.get("StandardStatus"),
-                "on_market_date": effective_on_market(raw),
+        "on_market_date": effective_on_market(raw),
         "off_market_date": parse_date(raw.get("OffMarketDate")),
         "purchase_contract_date": parse_date(raw.get("PurchaseContractDate")),
         "close_date": parse_date(raw.get("CloseDate")),
@@ -247,6 +247,40 @@ def _union_days(intervals):
     return total
 
 
+def _merge_earlier_relists(anchor, chain, sale, prior):
+    """Shared by the sold and pending chains. Walks backwards from the anchor
+    and appends earlier listings (to `chain`, in place) that came on market
+    on/after the flipper's purchase and went off market no more than
+    RELIST_GAP_DAYS before the next one came on. Stops at the first gap that's
+    too big, or at an earlier Closed listing (that's a different sale)."""
+    earlier = [
+        l for l in sale
+        if all(l is not c for c in chain)
+        and l["on_market_date"]
+        and anchor["on_market_date"]
+        and l["on_market_date"] < anchor["on_market_date"]
+        and (prior is None or l["on_market_date"] >= prior)
+    ]
+    earlier.sort(key=lambda l: l["on_market_date"], reverse=True)
+
+    current_start = min(l["on_market_date"] for l in chain if l["on_market_date"]) if anchor["on_market_date"] else None
+    for l in earlier:
+        if current_start is None:
+            break
+        if _is_closed(l):
+            break  # an earlier closed sale is a different transaction
+        end = _listing_end(l)
+        if end is None:
+            break  # can't judge the gap from MLS data -> don't guess
+        gap = (current_start - end).days
+        if gap <= RELIST_GAP_DAYS:  # negative gap = overlapping records, also same effort
+            chain.append(l)
+            current_start = min(current_start, l["on_market_date"])
+        else:
+            break
+    return chain
+
+
 def build_chain(raw_listings, prior_transfer_date, latest_transfer_date):
     """
     Returns (summary_dict, normalized_listings). Pure function - no I/O.
@@ -286,36 +320,12 @@ def build_chain(raw_listings, prior_transfer_date, latest_transfer_date):
             chain.append(l)
 
     # --- 2. Walk backwards merging relists ----------------------------------
-    earlier = [
-        l for l in sale
-        if all(l is not c for c in chain)
-        and l["on_market_date"]
-        and anchor["on_market_date"]
-        and l["on_market_date"] < anchor["on_market_date"]
-        and (prior is None or l["on_market_date"] >= prior)
-    ]
-    earlier.sort(key=lambda l: l["on_market_date"], reverse=True)
-
-    current_start = min(l["on_market_date"] for l in chain if l["on_market_date"]) if anchor["on_market_date"] else None
-    for l in earlier:
-        if current_start is None:
-            break
-        if _is_closed(l):
-            break  # an earlier closed sale is a different transaction
-        end = _listing_end(l)
-        if end is None:
-            break  # can't judge the gap from MLS data -> don't guess
-        gap = (current_start - end).days
-        if gap <= RELIST_GAP_DAYS:  # negative gap = overlapping records, also same effort
-            chain.append(l)
-            current_start = min(current_start, l["on_market_date"])
-        else:
-            break
+    _merge_earlier_relists(anchor, chain, sale, prior)
 
     for l in chain:
         l["in_chain"] = True
 
-        # --- 3. Days on market: listed -> CLOSED ------------------------------
+    # --- 3. Days on market: listed -> CLOSED ------------------------------
     # One number covering the full time the property was tied up in the
     # sale: days actively listed across merged relists (off-market gaps
     # between relists excluded) PLUS escrow through the close date. Any
@@ -343,8 +353,8 @@ def build_chain(raw_listings, prior_transfer_date, latest_transfer_date):
             "mls_contract_date": contract.isoformat(),
             "mls_close_date": close.isoformat() if close else None,
         }, listings
-    
-        days_on_market = None
+
+    days_on_market = None
     if first_on and close and close >= first_on:
         intervals = []
         for l in chain:
@@ -386,6 +396,154 @@ def build_chain(raw_listings, prior_transfer_date, latest_transfer_date):
         "mls_close_date": anchor["close_date"].isoformat() if anchor["close_date"] else None,
     }
     return summary, listings
+
+
+# ============================================================
+# Pending (under-contract) chain
+# ============================================================
+
+def status_group(standard_status):
+    """Collapse RESO StandardStatus spellings into the groups we act on."""
+    s = "".join(ch for ch in (standard_status or "").lower() if ch.isalpha())
+    if s in ("pending", "activeundercontract", "undercontract"):
+        return "pending"
+    if s in ("active", "comingsoon"):
+        return "active"
+    if s == "closed":
+        return "closed"
+    if s in ("canceled", "cancelled", "expired", "withdrawn", "hold", "delete", "deleted"):
+        return "off_market"
+    return s or "unknown"
+
+
+# When two feed records describe the same listing with different statuses
+# (one system lagging the other), trust the more advanced one.
+_STATUS_RANK = {"closed": 4, "pending": 3, "active": 2, "off_market": 1}
+
+
+def build_pending_chain(raw_listings, purchase_date, today=None):
+    """
+    The flipper's CURRENT resale listing, for a property that has not sold yet.
+    Pure function - no I/O. Returns (summary_dict, normalized_listings).
+
+      anchor  = the most recent For Sale listing that came on market on/after
+                the flipper's purchase (prior_transfer_date)
+      chain   = anchor + duplicate feed records + earlier relists merged with
+                the same rules as the sold chain (gap <= RELIST_GAP_DAYS)
+
+    summary["pending_mls_status"] is one of:
+      pending | active | closed | off_market | not_found | no_listing_after_purchase
+    """
+    purchase = parse_date(purchase_date)
+    listings = [normalize_listing(r) for r in raw_listings]
+    for l in listings:
+        l["in_chain"] = False
+
+    if not listings:
+        return {"pending_mls_status": "not_found"}, listings
+
+    sale = [l for l in listings if l["_is_sale"] and l["on_market_date"]]
+    if purchase:
+        sale = [l for l in sale if l["on_market_date"] >= purchase]
+    if not sale:
+        return {"pending_mls_status": "no_listing_after_purchase"}, listings
+
+    latest_on = max(l["on_market_date"] for l in sale)
+    candidates = [l for l in sale if l["on_market_date"] == latest_on]
+    candidates.sort(key=lambda l: _STATUS_RANK.get(status_group(l["standard_status"]), 0), reverse=True)
+    anchor = candidates[0]
+    chain = [anchor]
+    for l in sale:
+        if l is anchor:
+            continue
+        same_listing = anchor["listing_id"] and l["listing_id"] == anchor["listing_id"]
+        if same_listing or any(l is c for c in candidates):
+            chain.append(l)
+
+    # Best status / contract / close info across the anchor's duplicate records
+    anchor_group = list(chain)
+    group = max((status_group(l["standard_status"]) for l in anchor_group),
+                key=lambda g: _STATUS_RANK.get(g, 0))
+    if any(l["close_date"] for l in anchor_group) and group != "closed":
+        group = "closed"
+    contract = max((l["purchase_contract_date"] for l in anchor_group if l["purchase_contract_date"]), default=None)
+    close_date = max((l["close_date"] for l in anchor_group if l["close_date"]), default=None)
+    close_price = next((l["close_price"] for l in anchor_group if l["close_price"]), None)
+    list_price = next((l["list_price"] for l in anchor_group if l["list_price"]), None)
+
+    _merge_earlier_relists(anchor, chain, sale, purchase)
+    for l in chain:
+        l["in_chain"] = True
+
+    first_on = min(l["on_market_date"] for l in chain if l["on_market_date"])
+    anchor_ids = {id(l) for l in anchor_group}
+
+    # Active days from first on market to contract (relist gaps excluded).
+    # Left blank when the contract predates the listing (entered after the
+    # fact, i.e. no real MLS exposure) - same rule as the sold chain.
+    days_to_contract = None
+    if contract and contract >= first_on:
+        intervals = []
+        for l in chain:
+            if id(l) in anchor_ids:
+                intervals.append((l["on_market_date"], contract))
+            else:
+                intervals.append((l["on_market_date"], _listing_end(l)))
+        days_to_contract = _union_days(intervals)
+
+    olps = [l["original_list_price"] if l["original_list_price"] is not None else l["list_price"] for l in chain]
+    olps = [p for p in olps if p]
+
+    def iso(d):
+        return d.isoformat() if d else None
+
+    summary = {
+        "pending_mls_status": group,
+        "pending_listing_keys": sorted({l["listing_key"] for l in chain if l["listing_key"]}),
+        "pending_listing_count": len({l["listing_id"] or l["listing_key"] for l in chain}),
+        "pending_first_on_market": iso(first_on),
+        "pending_contract_date": iso(contract),
+        "pending_days_to_contract": days_to_contract,
+        "pending_list_price": list_price,
+        "pending_highest_list_price": max(olps) if olps else None,
+        "pending_close_date": iso(close_date),
+        "pending_close_price": close_price,
+    }
+    return summary, listings
+
+
+def next_pending_status(current_status, mls_group, had_contract):
+    """
+    What `properties.status` should become after an MLS check of a pending
+    row. Pure function.
+
+      current_status  'under_contract' or 'fell_through'
+      mls_group       pending_mls_status from build_pending_chain
+      had_contract    True if we have EVER seen a contract on this listing
+                      chain (pending_contract_date was already set)
+
+    - pending                       -> under_contract (also revives a fell_through row)
+    - off_market (canceled, etc.)   -> fell_through
+    - active, after a contract      -> fell_through (back on market)
+    - active, never seen a contract -> unchanged (MLS feed may just lag PropertyRadar)
+    - closed                        -> under_contract (waiting for the sold list
+                                       to pick it up; never promoted from MLS alone)
+    - anything else (not_found...)  -> unchanged
+    """
+    if mls_group in ("pending", "closed"):
+        return "under_contract"
+    if mls_group == "off_market":
+        return "fell_through"
+    if mls_group == "active" and had_contract:
+        return "fell_through"
+    return current_status
+
+
+PENDING_EMPTY = {
+    "pending_listing_keys": None, "pending_listing_count": None, "pending_first_on_market": None,
+    "pending_contract_date": None, "pending_days_to_contract": None, "pending_list_price": None,
+    "pending_highest_list_price": None, "pending_close_date": None, "pending_close_price": None,
+}
 
 
 # ============================================================
@@ -452,16 +610,72 @@ def enrich_property(supabase, client, row, write=True):
     if write:
         update = {**summary, "mls_checked_at": now}
         supabase.table("properties").update(update).eq("radar_id", radar_id).execute()
-        if listings:
-            # Replace this property's audit rows so re-runs never leave stale ones
-            supabase.table("mls_listings").delete().eq("radar_id", radar_id).execute()
-            seen, rows = set(), []
-            for l in listings:
-                r = _listing_row(radar_id, l)
-                if r["listing_key"] in seen:
-                    continue
-                seen.add(r["listing_key"])
-                rows.append(r)
-            supabase.table("mls_listings").upsert(rows).execute()
+        _write_audit_rows(supabase, radar_id, listings)
 
     return summary
+
+
+def _write_audit_rows(supabase, radar_id, listings):
+    if not listings:
+        return
+    # Replace this property's audit rows so re-runs never leave stale ones
+    supabase.table("mls_listings").delete().eq("radar_id", radar_id).execute()
+    seen, rows = set(), []
+    for l in listings:
+        r = _listing_row(radar_id, l)
+        if r["listing_key"] in seen:
+            continue
+        seen.add(r["listing_key"])
+        rows.append(r)
+    supabase.table("mls_listings").upsert(rows).execute()
+
+
+def enrich_pending(supabase, client, row, write=True):
+    """
+    MLS check for a pending row. FREE (Realtyfeed only, no PropertyRadar).
+    row needs: radar_id, apn, prior_transfer_date, prior_price, status,
+    pending_contract_date. Updates the pending_* columns, the projected
+    spread, and the status transition (under_contract <-> fell_through).
+    Returns the dict that was (or would be) written.
+    """
+    radar_id = row["radar_id"]
+    now = datetime.utcnow().isoformat()
+    listings = []
+
+    if not row.get("apn"):
+        summary = {**PENDING_EMPTY, "pending_mls_status": "no_apn"}
+    else:
+        try:
+            raw = client.listings_for_apn(row["apn"])
+            summary, listings = build_pending_chain(raw, row.get("prior_transfer_date"))
+            summary = {**PENDING_EMPTY, **summary}
+        except Exception as e:
+            print(f"  [pending mls error for {radar_id}] {e}")
+            # Leave the last good values alone; just record the failed check
+            summary = {"pending_mls_status": "error"}
+
+    update = dict(summary)
+    update["pending_checked_at"] = now
+
+    if "pending_list_price" in summary:
+        purchase = to_num(row.get("prior_price"))
+        lp = to_num(summary.get("pending_list_price"))
+        if purchase and lp:
+            update["projected_spread_amount"] = lp - purchase
+            update["projected_spread_pct"] = round((lp - purchase) / purchase * 100, 2)
+        else:
+            update["projected_spread_amount"] = None
+            update["projected_spread_pct"] = None
+
+    current = row.get("status")
+    if current in ("under_contract", "fell_through"):
+        new_status = next_pending_status(current, summary.get("pending_mls_status"),
+                                         bool(row.get("pending_contract_date") or summary.get("pending_contract_date")))
+        if new_status != current:
+            update["status"] = new_status
+            update["fell_through_at"] = now if new_status == "fell_through" else None
+
+    if write:
+        supabase.table("properties").update(update).eq("radar_id", radar_id).execute()
+        _write_audit_rows(supabase, radar_id, listings)
+    return update
