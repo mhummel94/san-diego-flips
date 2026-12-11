@@ -44,6 +44,8 @@ PROPERTY_URL = "https://api.realtyfeed.com/reso/odata/Property"
 RELIST_GAP_DAYS = 30      # "within a month" -> same marketing effort
 CLOSE_MATCH_DAYS = 45     # MLS CloseDate vs county recording date tolerance
 CDOM_TOLERANCE_DAYS = 7   # how far CDOM may drift from our own calc and still count as "clean"
+PURCHASE_CLOSE_TOLERANCE_DAYS = 7  # a listing that closed within this many days after the flipper's
+                                   # purchase recorded is the PURCHASE (fixer) sale, not the resale
 
 SELECT_FIELDS = [
     # The three the metrics are built from
@@ -421,6 +423,18 @@ def status_group(standard_status):
 _STATUS_RANK = {"closed": 4, "pending": 3, "active": 2, "off_market": 1}
 
 
+def _is_purchase_listing(l, purchase):
+    """The listing the flipper BOUGHT through. Some of these carry an
+    on-market/entry date after the purchase recorded (entered after the fact),
+    so the on-market filter alone doesn't catch them. A resale can't go under
+    contract before the flipper owns the house, or close within days of it."""
+    if l["purchase_contract_date"] and l["purchase_contract_date"] < purchase:
+        return True
+    if l["close_date"] and l["close_date"] <= purchase + timedelta(days=PURCHASE_CLOSE_TOLERANCE_DAYS):
+        return True
+    return False
+
+
 def build_pending_chain(raw_listings, purchase_date, today=None):
     """
     The flipper's CURRENT resale listing, for a property that has not sold yet.
@@ -444,7 +458,7 @@ def build_pending_chain(raw_listings, purchase_date, today=None):
 
     sale = [l for l in listings if l["_is_sale"] and l["on_market_date"]]
     if purchase:
-        sale = [l for l in sale if l["on_market_date"] >= purchase]
+        sale = [l for l in sale if l["on_market_date"] >= purchase and not _is_purchase_listing(l, purchase)]
     if not sale:
         return {"pending_mls_status": "no_listing_after_purchase"}, listings
 
@@ -512,31 +526,53 @@ def build_pending_chain(raw_listings, purchase_date, today=None):
     return summary, listings
 
 
-def next_pending_status(current_status, mls_group, had_contract):
-    """
-    What `properties.status` should become after an MLS check of a pending
-    row. Pure function.
+# Pipeline statuses for flips that haven't sold yet (see flows.py):
+#   listed          on the market, no accepted offer
+#   under_contract  pending / active-under-contract (or PropertyRadar's pending list says so)
+#   fell_through    was under contract, then escrow failed
+#   delisted        listing canceled / expired / withdrawn without ever going under contract
+PIPELINE_STATUSES = ("listed", "under_contract", "fell_through", "delisted")
 
-      current_status  'under_contract' or 'fell_through'
+
+def next_pipeline_status(current_status, mls_group, had_contract):
+    """
+    What `properties.status` should become after an MLS check of a
+    not-yet-sold row. Pure function.
+
+      current_status  one of PIPELINE_STATUSES
       mls_group       pending_mls_status from build_pending_chain
       had_contract    True if we have EVER seen a contract on this listing
                       chain (pending_contract_date was already set)
 
-    - pending                       -> under_contract (also revives a fell_through row)
-    - off_market (canceled, etc.)   -> fell_through
-    - active, after a contract      -> fell_through (back on market)
-    - active, never seen a contract -> unchanged (MLS feed may just lag PropertyRadar)
-    - closed                        -> under_contract (waiting for the sold list
-                                       to pick it up; never promoted from MLS alone)
-    - anything else (not_found...)  -> unchanged
+    MLS pending / closed      -> under_contract (closed = waiting for the sold
+                                 list; never promoted to sold from MLS alone)
+    MLS active:
+      listed / delisted       -> listed (relisted)
+      under_contract          -> fell_through if a contract was seen, else
+                                 unchanged (PropertyRadar's pending list said
+                                 pending; the MLS feed may just lag)
+      fell_through            -> unchanged (back on market after failed escrow)
+    MLS canceled/expired/withdrawn:
+      under_contract / fell_through -> fell_through
+      listed / delisted             -> delisted
+    anything else (not_found, no_listing_after_purchase, error) -> unchanged
     """
     if mls_group in ("pending", "closed"):
         return "under_contract"
+    if mls_group == "active":
+        if current_status == "under_contract":
+            return "fell_through" if had_contract else "under_contract"
+        if current_status == "fell_through":
+            return "fell_through"
+        return "listed"
     if mls_group == "off_market":
-        return "fell_through"
-    if mls_group == "active" and had_contract:
-        return "fell_through"
+        if current_status in ("under_contract", "fell_through"):
+            return "fell_through"
+        return "delisted"
     return current_status
+
+
+next_pending_status = next_pipeline_status  # backwards-compatible name
 
 
 PENDING_EMPTY = {
@@ -632,10 +668,11 @@ def _write_audit_rows(supabase, radar_id, listings):
 
 def enrich_pending(supabase, client, row, write=True):
     """
-    MLS check for a pending row. FREE (Realtyfeed only, no PropertyRadar).
+    MLS check for a not-yet-sold row (listed / under_contract / fell_through /
+    delisted). FREE (Realtyfeed only, no PropertyRadar).
     row needs: radar_id, apn, prior_transfer_date, prior_price, status,
     pending_contract_date. Updates the pending_* columns, the projected
-    spread, and the status transition (under_contract <-> fell_through).
+    spread, and the status (see next_pipeline_status).
     Returns the dict that was (or would be) written.
     """
     radar_id = row["radar_id"]
@@ -668,11 +705,12 @@ def enrich_pending(supabase, client, row, write=True):
             update["projected_spread_pct"] = None
 
     current = row.get("status")
-    if current in ("under_contract", "fell_through"):
-        new_status = next_pending_status(current, summary.get("pending_mls_status"),
-                                         bool(row.get("pending_contract_date") or summary.get("pending_contract_date")))
+    if current in PIPELINE_STATUSES:
+        new_status = next_pipeline_status(current, summary.get("pending_mls_status"),
+                                          bool(row.get("pending_contract_date") or summary.get("pending_contract_date")))
         if new_status != current:
             update["status"] = new_status
+            update["stage_changed_at"] = now
             update["fell_through_at"] = now if new_status == "fell_through" else None
 
     if write:

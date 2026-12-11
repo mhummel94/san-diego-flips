@@ -1,14 +1,17 @@
 """
-One-off load of properties ALREADY on the pending Dynamic List
-----------------------------------------------------------------
+One-off load of properties ALREADY on the active or pending Dynamic List
+--------------------------------------------------------------------------
 PropertyRadar's "New Match" webhook only fires for properties that join the
 list after Automations are turned on. Run this once to bring in everything
 that was already pending, using a CSV export of the list.
 
-Each property goes through exactly the same code as the live pending webhook
-(flows.handle_pending_webhook), so the same paid calls, ledger and skip rules
-apply: anything already in the pending ledger, or already in our sold data,
-is skipped before any money is spent.
+Each property goes through exactly the same code as the live webhook
+(flows.handle_pipeline_webhook), so the same paid calls, ledger and skip rules
+apply: anything already tracked, already paid for, or already in our sold
+data is skipped before any money is spent. With --list pending, a property
+already tracked as listed is moved to under_contract for free.
+
+Use --list active for the active list's export (default: pending).
 
 Run locally from this folder (reads .env like phase1_backfill.py does).
 Run migrations/003_pending_flips.sql in Supabase FIRST.
@@ -36,7 +39,7 @@ from supabase import create_client
 load_dotenv()
 
 import propertyradar as pr  # noqa: E402  (reads PROPERTYRADAR_API_KEY at import)
-from flows import handle_pending_webhook  # noqa: E402
+from flows import handle_pipeline_webhook  # noqa: E402
 from mls import RealtyfeedClient, enrich_pending  # noqa: E402
 
 # PropertyRadar export header -> webhook payload key. Several spellings are
@@ -69,6 +72,8 @@ def map_columns(headers):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--csv", required=True)
+    p.add_argument("--list", choices=["pending", "active"], default="pending",
+                   help="Which Dynamic List the CSV was exported from")
     p.add_argument("--limit", type=int)
     p.add_argument("--commit", action="store_true")
     args = p.parse_args()
@@ -104,14 +109,18 @@ def main():
         for x in sb.table("properties").select("radar_id, source_list, status").in_("radar_id", ids[i:i + 200]).execute().data or []:
             existing[x["radar_id"]] = x
 
+    pipeline = ("active", "pending")
+    tracked = {rid for rid, x in existing.items() if x.get("source_list") in pipeline}
     to_buy = [pl for pl in payloads if pl["RadarID"] not in ledger and
-              (pl["RadarID"] not in existing or existing[pl["RadarID"]].get("source_list") == "pending")]
+              (pl["RadarID"] not in existing or existing[pl["RadarID"]].get("source_list") in pipeline)]
+    to_process = [pl for pl in payloads if pl["RadarID"] in tracked or pl in to_buy]
     print(f"\nProperties in CSV:               {len(payloads)}")
-    print(f"  already in pending ledger:     {sum(1 for pl in payloads if pl['RadarID'] in ledger)}")
-    print(f"  already in sold data (skip):   {sum(1 for pl in payloads if pl['RadarID'] in existing and existing[pl['RadarID']].get('source_list') != 'pending')}")
+    print(f"  already tracked (free update): {sum(1 for pl in payloads if pl['RadarID'] in tracked)}")
+    print(f"  already in sold data (skip):   {sum(1 for pl in payloads if pl['RadarID'] in existing and pl['RadarID'] not in tracked)}")
     print(f"  would be PURCHASED:            {len(to_buy)}  (2 PropertyRadar calls each)")
     if args.limit:
         to_buy = to_buy[: args.limit]
+        to_process = [pl for pl in to_process if pl["RadarID"] in tracked or pl in to_buy]
 
     if not args.commit:
         print("\nDry run - re-run with --commit to purchase.")
@@ -119,16 +128,16 @@ def main():
 
     client = RealtyfeedClient()
     tally = {}
-    for i, pl in enumerate(to_buy, 1):
+    for i, pl in enumerate(to_process, 1):
         try:
-            result = handle_pending_webhook(sb, pr, pl)
+            result = handle_pipeline_webhook(sb, pr, pl, args.list)
         except Exception as e:
-            print(f"  [{i}/{len(to_buy)}] {pl['RadarID']} ERROR {e}")
+            print(f"  [{i}/{len(to_process)}] {pl['RadarID']} ERROR {e}")
             tally["error"] = tally.get("error", 0) + 1
             continue
         st = result["status"]
-        line = f"  [{i}/{len(to_buy)}] {pl['RadarID']} {pl.get('Address') or '':<30.30} {st}"
-        if result["record"] and st == "under_contract" and client.configured:
+        line = f"  [{i}/{len(to_process)}] {pl['RadarID']} {pl.get('Address') or '':<30.30} {st}"
+        if result["record"] and client.configured:
             m = enrich_pending(sb, client, result["record"])
             line += f"  MLS={m.get('pending_mls_status')} contract={m.get('pending_contract_date')}"
         print(line)

@@ -6,8 +6,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fake_supabase import FakeSupabase, FakePR, FakeMLS, deed
-from flows import (handle_sold_webhook, handle_pending_webhook, recheck_pending,
-                   prune_old_properties, log_webhook_event)
+from flows import (handle_sold_webhook, handle_pending_webhook, handle_active_webhook,
+                   recheck_pending, prune_old_properties, log_webhook_event)
 from mls import enrich_pending, build_pending_chain, next_pending_status, status_group
 
 APN = "157-791-64-00"
@@ -65,6 +65,20 @@ def test_pending_chain_no_listing_after_purchase():
     s, _ = build_pending_chain([PENDING_LISTING[0]], "2026-06-10")
     assert s["pending_mls_status"] == "no_listing_after_purchase"
 
+def test_purchase_listing_entered_after_purchase_is_not_the_resale():
+    # Real case (1736 Washington Pl): the flipper's purchase listing was
+    # entered in the MLS a week AFTER the purchase recorded
+    raws = [L("1", "A", "2026-10-05", "Closed", contract="2026-09-14", close="2026-09-28", lp=1_050_000, cp=1_000_000)]
+    assert build_pending_chain(raws, "2026-09-28")[0]["pending_mls_status"] == "no_listing_after_purchase"
+    # Same-day close variant (Lyons Valley Rd): contract after purchase but closed the next day
+    raws = [L("1", "A", "2026-03-18", "Closed", contract="2026-03-17", close="2026-03-17", lp=700_000, cp=700_000)]
+    assert build_pending_chain(raws, "2026-03-16")[0]["pending_mls_status"] == "no_listing_after_purchase"
+    # A genuine resale that already closed is still found (9217 Harness St)
+    raws = [L("0", "F", "2026-05-21", "Closed", contract="2026-05-20", close="2026-08-18", lp=430_000, cp=430_000),
+            L("1", "A", "2026-10-30", "Closed", contract="2026-11-10", close="2026-12-10", lp=729_000, cp=729_000)]
+    s, _ = build_pending_chain(raws, "2026-08-18")
+    assert s["pending_mls_status"] == "closed" and s["pending_close_date"] == "2026-12-10"
+
 def test_status_transitions():
     assert next_pending_status("under_contract", "off_market", False) == "fell_through"
     assert next_pending_status("under_contract", "active", True) == "fell_through"
@@ -113,6 +127,10 @@ def test_pending_resend_is_free():
     sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
     handle_pending_webhook(sb, pr, PAYLOAD)
     pr.calls.clear()
+    assert handle_pending_webhook(sb, pr, PAYLOAD)["status"] == "skipped_already_tracked"
+    assert pr.calls == []
+    # Even if the row is gone (pruned), the permanent ledger still blocks a re-charge
+    del sb.tables["properties"][("P1",)]
     assert handle_pending_webhook(sb, pr, PAYLOAD)["status"] == "skipped_already_processed"
     assert pr.calls == []
 
@@ -176,25 +194,114 @@ def test_recheck_fell_through_and_revives():
     assert row["status"] == "under_contract" and row["fell_through_at"] is None
     assert row["pending_contract_date"] == "2026-11-20"
 
-def test_prune_pending_after_60_days_only():
-    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE, "P2": BEFORE, "P3": BEFORE})
-    old = (datetime.utcnow() - timedelta(days=61)).isoformat()
-    for rid in ("P1", "P2", "P3"):
-        handle_pending_webhook(sb, pr, {**PAYLOAD, "RadarID": rid})
-    sb.row("P1")["created_at"] = old                     # stale, never sold -> delete
-    sb.row("P2")["created_at"] = old                     # stale but fell through -> keep (18-month rule)
-    sb.row("P2")["status"] = "fell_through"
-    sb.row("P2")["updated_at"] = datetime.utcnow().isoformat()
-    pr.transfers["P3"] = AFTER                           # promoted to sold -> keep
-    handle_sold_webhook(sb, pr, {**PAYLOAD, "RadarID": "P3"})
-    sb.row("P3")["created_at"] = old
+def _ago(days):
+    return (datetime.utcnow() - timedelta(days=days)).isoformat()
+
+def test_prune_by_stage():
+    ids = ["P%d" % i for i in range(1, 9)]
+    sb, pr = FakeSupabase(), FakePR(transfers={i: BEFORE for i in ids})
+    for i in ids:
+        handle_pending_webhook(sb, pr, {**PAYLOAD, "RadarID": i})
+    def set_(rid, **kw): sb.row(rid).update(kw)
+    set_("P1", stage_changed_at=_ago(61))                                     # under contract 61d, no MLS date -> delete
+    set_("P2", pending_contract_date=_ago(61)[:10], stage_changed_at=_ago(5)) # contract 61d ago -> delete
+    set_("P3", pending_contract_date=_ago(30)[:10], stage_changed_at=_ago(90))# contract 30d ago -> keep
+    set_("P4", status="listed", pending_mls_status="active", stage_changed_at=_ago(200))  # still live -> keep
+    set_("P5", status="listed", pending_mls_status="no_listing_after_purchase", stage_changed_at=_ago(61))  # never confirmed -> delete
+    set_("P6", status="delisted", stage_changed_at=_ago(61))                  # ended 61d ago -> delete
+    set_("P7", status="fell_through", stage_changed_at=_ago(61), updated_at=_ago(1))  # 18-month rule -> keep
+    pr.transfers["P8"] = AFTER                                                # sold -> keep
+    handle_sold_webhook(sb, pr, {**PAYLOAD, "RadarID": "P8"})
+    set_("P8", stage_changed_at=_ago(300))
     log_webhook_event(sb, "pending", PAYLOAD)
-    list(sb.tables["webhook_events"].values())[0]["received_at"] = (datetime.utcnow() - timedelta(days=91)).isoformat()
+    list(sb.tables["webhook_events"].values())[0]["received_at"] = _ago(91)
 
     counts = prune_old_properties(sb)
-    assert sb.row("P1") is None and sb.row("P2") is not None and sb.row("P3") is not None
-    assert counts["pending_expired"] == 1 and counts["webhook_events"] == 1
+    gone = sorted(i for i in ids if sb.row(i) is None)
+    assert gone == ["P1", "P2", "P5", "P6"], gone
+    assert counts["pipeline_expired"] == 4 and counts["webhook_events"] == 1
     assert ("P1",) in sb.tables["processed_pending_radar_ids"]   # ledger is permanent
+
+
+# ---------------- listed -> under contract -> sold ----------------
+
+ACTIVE_LISTING = [PENDING_LISTING[0], L("1", "A", "2026-10-01", "Active", olp=1_150_000, lp=1_125_000)]
+
+def test_active_list_creates_listed_row():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    r = handle_active_webhook(sb, pr, PAYLOAD)
+    row = sb.row("P1")
+    assert r["status"] == "listed" and row["source_list"] == "active" and row["stage_changed_at"]
+    enrich_pending(sb, FakeMLS({APN: ACTIVE_LISTING}), r["record"])
+    assert sb.row("P1")["status"] == "listed" and sb.row("P1")["projected_spread_amount"] == 325_000
+
+def test_pending_list_promotes_listed_row_for_free():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    handle_active_webhook(sb, pr, PAYLOAD)
+    sb.row("P1")["stage_changed_at"] = _ago(20)
+    pr.calls.clear()
+    r = handle_pending_webhook(sb, pr, PAYLOAD)
+    assert r["status"] == "promoted_to_under_contract" and pr.calls == []
+    row = sb.row("P1")
+    assert row["status"] == "under_contract" and row["stage_changed_at"] > _ago(1)
+    assert row["prior_price"] == 800_000 and row["source_list"] == "active"   # where it was first seen
+    # background MLS check runs on the returned record; MLS feed still lagging
+    # (Active, no contract) must NOT drag it back to listed
+    enrich_pending(sb, FakeMLS({APN: ACTIVE_LISTING}), r["record"])
+    assert sb.row("P1")["status"] == "under_contract"
+
+def test_daily_recheck_moves_listed_to_under_contract():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    handle_active_webhook(sb, pr, PAYLOAD)
+    mls = FakeMLS({APN: ACTIVE_LISTING})
+    recheck_pending(sb, mls)
+    assert sb.row("P1")["status"] == "listed"
+    mls.by_apn[APN] = PENDING_LISTING
+    recheck_pending(sb, mls)
+    row = sb.row("P1")
+    assert row["status"] == "under_contract" and row["pending_contract_date"] == "2026-10-21"
+
+def test_listed_canceled_is_delisted_and_relist_revives():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    handle_active_webhook(sb, pr, PAYLOAD)
+    mls = FakeMLS({APN: [PENDING_LISTING[0], L("1", "A", "2026-10-01", "Canceled", off="2026-11-01", olp=1e6, lp=1e6)]})
+    recheck_pending(sb, mls)
+    assert sb.row("P1")["status"] == "delisted" and sb.row("P1").get("fell_through_at") is None
+    mls.by_apn[APN].append(L("2", "B", "2026-11-20", "Active", olp=990_000, lp=990_000))
+    recheck_pending(sb, mls)
+    assert sb.row("P1")["status"] == "listed"
+
+def test_listed_straight_to_sold():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    handle_active_webhook(sb, pr, PAYLOAD)
+    pr.transfers["P1"] = AFTER
+    pr.calls.clear()
+    r = handle_sold_webhook(sb, pr, PAYLOAD)
+    assert r["promoted"] and sb.row("P1")["status"] == "complete"
+    assert pr.calls == [("transactions", "P1")]
+
+def test_active_webhook_never_downgrades_under_contract():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})
+    handle_pending_webhook(sb, pr, PAYLOAD)
+    pr.calls.clear()
+    assert handle_active_webhook(sb, pr, PAYLOAD)["status"] == "skipped_already_tracked"
+    assert sb.row("P1")["status"] == "under_contract" and pr.calls == []
+
+def test_active_skips_sold_data():
+    sb, pr = FakeSupabase(), FakePR(transfers={"P1": AFTER})
+    handle_sold_webhook(sb, pr, PAYLOAD)
+    pr.calls.clear()
+    assert handle_active_webhook(sb, pr, PAYLOAD)["status"] == "skipped_already_in_sold_data"
+    assert pr.calls == []
+
+def test_status_transitions_listed():
+    assert next_pending_status("listed", "pending", False) == "under_contract"
+    assert next_pending_status("listed", "closed", False) == "under_contract"
+    assert next_pending_status("listed", "off_market", False) == "delisted"
+    assert next_pending_status("delisted", "active", False) == "listed"
+    assert next_pending_status("fell_through", "active", True) == "fell_through"
+    assert next_pending_status("listed", "not_found", False) == "listed"
+
 
 def test_pruned_pending_then_sold_still_processes():
     sb, pr = FakeSupabase(), FakePR(transfers={"P1": BEFORE})

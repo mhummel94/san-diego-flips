@@ -17,12 +17,14 @@ table lean and relevant. The webhook's cost-safeguard does NOT depend on
 ENDPOINTS
   POST /webhook/propertyradar           <- SOLD list "New Match" payloads
   POST /webhook/propertyradar/pending   <- PENDING list "New Match" payloads
+  POST /webhook/propertyradar/active    <- ACTIVE (listed) list "New Match" payloads
   GET  /export.csv?token=...            <- streams the current table as a CSV
   GET  /admin/recheck-pending?token=... <- runs the pending MLS re-check now (free)
   GET  /health                          <- for Railway's health check
 
-PENDING FLIPS: see flows.py for how pending rows are stored, promoted to
-sold, re-checked daily against the MLS, and pruned after 60 days.
+ACTIVE + PENDING FLIPS: see flows.py for how not-yet-sold rows move
+listed -> under_contract -> sold, are re-checked daily against the MLS, and
+are pruned.
 
 ENVIRONMENT VARIABLES (set these in Railway's dashboard, not in code)
   PROPERTYRADAR_API_KEY      your PropertyRadar API key (same one used locally)
@@ -34,9 +36,10 @@ ENVIRONMENT VARIABLES (set these in Railway's dashboard, not in code)
                               service needs write access), from the same page
   EXPORT_TOKEN                 a password you make up, required as
                               ?token=... on /export.csv and /admin/*
-  PROPERTYRADAR_PENDING_WEBHOOK_SECRET  OPTIONAL. Secret for the pending
-                              list's webhook if you gave it a different one;
-                              otherwise PROPERTYRADAR_WEBHOOK_SECRET is used.
+  PROPERTYRADAR_PENDING_WEBHOOK_SECRET  OPTIONAL. Secret for the active and
+                              pending lists' webhooks if you gave them a
+                              different one; PROPERTYRADAR_WEBHOOK_SECRET is
+                              always accepted too.
   REALTYFEED_CLIENT_ID        MLS (Realtyfeed) client_id - see mls.py
   REALTYFEED_CLIENT_SECRET    MLS (Realtyfeed) client_secret
   REALTYFEED_API_KEY          OPTIONAL, only if your account needs x-api-key
@@ -76,7 +79,7 @@ from supabase import create_client, Client
 
 import propertyradar as pr
 from flows import (
-    handle_sold_webhook, handle_pending_webhook, log_webhook_event,
+    handle_sold_webhook, handle_pipeline_webhook, log_webhook_event,
     recheck_pending, prune_old_properties,
 )
 from mls import RealtyfeedClient, enrich_property, enrich_pending
@@ -166,19 +169,30 @@ async def propertyradar_webhook(request: Request, background_tasks: BackgroundTa
             "promoted_from_pending": result.get("promoted", False)}
 
 
-@app.post("/webhook/propertyradar/pending")
-async def propertyradar_pending_webhook(request: Request, background_tasks: BackgroundTasks):
-    """PENDING list. Creates an under_contract row (flipper's purchase in prior_*)."""
-    payload = await read_webhook(request, [PENDING_WEBHOOK_SECRET or WEBHOOK_SECRET, WEBHOOK_SECRET], "pending")
+async def pipeline_webhook(request: Request, background_tasks: BackgroundTasks, stage):
+    payload = await read_webhook(request, [PENDING_WEBHOOK_SECRET, WEBHOOK_SECRET], stage)
     try:
-        result = handle_pending_webhook(supabase, pr, payload)
+        result = handle_pipeline_webhook(supabase, pr, payload, stage)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    if result["record"] and result["status"] == "under_contract" and mls_client.configured:
+    if result["record"] and mls_client.configured:
         background_tasks.add_task(run_pending_enrichment, result["record"])
 
     return {"ok": True, "radar_id": payload["RadarID"], "status": result["status"]}
+
+
+@app.post("/webhook/propertyradar/pending")
+async def propertyradar_pending_webhook(request: Request, background_tasks: BackgroundTasks):
+    """PENDING list. New property -> under_contract. Already-tracked listed /
+    delisted / fell-through property -> moved to under_contract, no charge."""
+    return await pipeline_webhook(request, background_tasks, "pending")
+
+
+@app.post("/webhook/propertyradar/active")
+async def propertyradar_active_webhook(request: Request, background_tasks: BackgroundTasks):
+    """ACTIVE (listed) list. New property -> listed."""
+    return await pipeline_webhook(request, background_tasks, "active")
 
 
 def run_mls_enrichment(record):
@@ -195,12 +209,12 @@ def run_mls_enrichment(record):
 def run_pending_enrichment(record):
     try:
         result = enrich_pending(supabase, mls_client, record)
-        print(f"[pending] {record['radar_id']}: {result.get('pending_mls_status')} "
+        print(f"[pipeline] {record['radar_id']}: {result.get('status', record.get('status'))} / MLS {result.get('pending_mls_status')} "
               f"contract={result.get('pending_contract_date')} list={result.get('pending_list_price')} "
               f"days_to_contract={result.get('pending_days_to_contract')}")
     except Exception as e:
         # The daily re-check will pick it up again.
-        print(f"[pending] ERROR enriching {record.get('radar_id')}: {e}")
+        print(f"[pipeline] ERROR enriching {record.get('radar_id')}: {e}")
 
 
 def require_token(token):
@@ -210,8 +224,8 @@ def require_token(token):
 
 @app.get("/admin/recheck-pending")
 def admin_recheck_pending(background_tasks: BackgroundTasks, token: str = Query(...)):
-    """Runs the (free) MLS re-check of pending rows now instead of waiting for
-    the daily run. Results go to the Railway logs."""
+    """Runs the (free) MLS re-check of listed / under-contract rows now
+    instead of waiting for the daily run. Results go to the Railway logs."""
     require_token(token)
     background_tasks.add_task(recheck_pending, supabase, mls_client)
     return {"ok": True, "started": "pending re-check (see Railway logs)"}
@@ -265,7 +279,7 @@ def _daily_loop():
         try:
             recheck_pending(supabase, mls_client)
         except Exception as e:
-            print(f"[pending] ERROR in daily re-check: {e}")
+            print(f"[pipeline] ERROR in daily re-check: {e}")
         time.sleep(24 * 60 * 60)
 
 

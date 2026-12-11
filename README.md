@@ -118,72 +118,88 @@ background, after the ledger write. If the Realtyfeed variables are not set,
 the webhook behaves exactly as before.
 
 Tests for the chain logic: `python tests/test_mls_chain.py`
-## Pending (under-contract) flips
+## Active and pending flips (not yet sold)
 
-A second PropertyRadar Dynamic List (flips that have gone **pending**) feeds
-the same database. Pending flips live in the same `properties` row they will
-have once they sell:
+Two more PropertyRadar Dynamic Lists, **active** (listed) flips and
+**pending** (under-contract) flips, feed the same database. A flip that hasn't
+sold yet lives in the same `properties` row it will have once it sells:
+
+```
+listed  ->  under_contract  ->  complete (sold)
+   |              |
+delisted      fell_through
+```
 
 | status | meaning |
 |---|---|
-| `under_contract` | the flipper's resale is pending / active-under-contract |
-| `fell_through` | the deal fell out of escrow (back on market, canceled, expired, withdrawn) |
-| `complete` | sold (exactly as before). A promoted pending row keeps its `pending_*` columns |
+| `listed` | on the market, no accepted offer |
+| `under_contract` | pending / active-under-contract |
+| `fell_through` | was under contract, escrow failed |
+| `delisted` | listing canceled / expired / withdrawn before any contract |
+| `complete` | sold (exactly as before). Promoted rows keep their `pending_*` columns |
 
 - The flipper's **purchase** goes in `prior_*`; `latest_*` stays empty until
   the resale records. Anything filtering `status = 'complete'` is unaffected.
-- From the MLS (free): `pending_contract_date`, `pending_days_to_contract`
-  (active days, first on market to contract, with relist gaps excluded), `pending_list_price`,
-  `pending_highest_list_price`, and `projected_spread_amount` / `_pct`
-  (list price minus purchase price, **not** a sale price).
-- **Sold updates pending:** when the sold list matches a property that's
-  `under_contract` or `fell_through`, the row is promoted in place. That's one paid
-  transactions pull; the paid specs call is skipped because the pending row
-  already has the APN and property type.
-- **Daily MLS re-check (free)** of every `under_contract` row (and
-  `fell_through` rows for 60 days, in case they go pending again). A row is
-  never marked sold from the MLS alone; the sold list stays the source of truth.
-- **Retention:** pending-list rows that never sell are deleted **60 days**
-  after they arrive. `fell_through` rows follow the normal 18-month rule.
-  `webhook_events` (raw payloads) are kept 90 days.
-- **No double charges:** `processed_pending_radar_ids` is the permanent
-  pending-stage ledger, separate from `processed_radar_ids` (sold stage). A
-  pending webhook for a property already in the sold data is skipped before
-  any paid call. Details are in the docstring at the top of `flows.py`.
-- `source_list` records which list first brought a row in (`sold` / `pending`).
+- From the MLS (free): `pending_first_on_market`, `pending_contract_date`,
+  `pending_days_to_contract` (active days from listing to contract, with
+  relist gaps excluded), `pending_list_price`, `pending_highest_list_price`,
+  and `projected_spread_amount` / `_pct` (list price minus purchase price,
+  **not** a sale price).
+- **Moving between stages:**
+  - The pending list matching a `listed` property moves it to
+    `under_contract` immediately, with **no paid call**.
+  - The **daily MLS re-check** (free) also moves rows between stages, in case
+    a list misses a change.
+  - The sold list matching any not-yet-sold row **promotes it in place** to
+    `complete`. That's one paid transactions pull; the paid specs call is skipped.
+  - A row is never marked sold from the MLS alone; the sold list stays the
+    source of truth.
+- **Retention:**
+  - `listed`: kept while the MLS shows the listing active.
+  - `under_contract`: deleted 60 days after the contract date if it never sells.
+  - `delisted`: deleted 60 days after the listing ended.
+  - `fell_through`: kept 18 months.
+  - `webhook_events` (raw payloads): kept 90 days.
+- **No double charges:** each property is paid for once when it first arrives
+  from either list (`processed_pending_radar_ids`), and once when it sells
+  (`processed_radar_ids`). An active/pending webhook for a property already
+  in the sold data is skipped before any paid call. Details are in the
+  docstring at the top of `flows.py`.
+- `source_list` records which list first brought a row in
+  (`sold` / `active` / `pending`). `stage_changed_at` records when the row
+  entered its current status.
 
-### Go-live steps (in this order)
+### Setup
 
-1. **Supabase:** run `migrations/003_pending_flips.sql` in the SQL Editor.
-   Do this *before* deploying, because the new code writes columns this migration creates.
-2. **Railway:** deploy the new code. No new variables are needed. Optional:
-   `PROPERTYRADAR_PENDING_WEBHOOK_SECRET` if you give the pending webhook a
-   different secret. Check that `GET /health` returns ok.
-3. **PropertyRadar: add a second webhook.**
-   1. Account Settings -> Integrations & API -> Add Integration
-   2. Webhook Name: e.g. `Flip DB - Pending`
-   3. Webhook URL: `https://your-app.up.railway.app/webhook/propertyradar/pending`
-      (note the `/pending` on the end)
-   4. Webhook Secret: the same string as `PROPERTYRADAR_WEBHOOK_SECRET`
-4. **PropertyRadar: point the pending list at it.**
-   1. Open the pending Dynamic List and make sure **Monitoring** is enabled
-   2. Automations -> enable -> **New Match** trigger
-   3. Choose the **Pending** webhook from step 3, not the sold one
-5. **Check the first deliveries.** Every payload is saved to `webhook_events`
-   (Supabase Table Editor -> webhook_events), and Railway's logs show the
-   result of each one. A test webhook with a made-up RadarID will fail with
-   a 500, which is expected and harmless.
-6. **Load the flips that were already pending.** New Match only fires for
-   properties that join the list from now on. Export the pending list to CSV
-   with these columns: Radar ID, Address, City, ZIP, Sq Ft, Year Built, Beds,
-   Baths, APN. Then run:
+1. **Supabase:** run `migrations/003_pending_flips.sql` (done Dec 11, 2026),
+   then `migrations/004_listed_stage.sql`, before deploying the code.
+2. **Railway:** deploy. No new variables are needed.
+   `PROPERTYRADAR_PENDING_WEBHOOK_SECRET` is optional, for when the
+   active/pending integrations use a different secret.
+3. **PropertyRadar:** add one integration per list (Account Settings ->
+   Integrations & API -> Add Integration), each with the same secret as
+   `PROPERTYRADAR_WEBHOOK_SECRET`:
+   - `Flip DB - Pending`: `https://san-diego-flips-production.up.railway.app/webhook/propertyradar/pending`
+   - `Flip DB - Active`: `https://san-diego-flips-production.up.railway.app/webhook/propertyradar/active`
+
+   On each Dynamic List, turn on Monitoring, then Automations -> New Match
+   -> select that list's integration.
+4. **Load the properties already on each list:** either use PropertyRadar's
+   "Export to integration" (send the **active** list first, then **pending**),
+   or export each list to CSV and run:
    ```
-   python pending_backfill.py --csv PendingExport.csv                     # dry run, free
-   python pending_backfill.py --csv PendingExport.csv --commit --limit 3  # PAID, 3 properties
-   python pending_backfill.py --csv PendingExport.csv --commit            # PAID, the rest
+   python pending_backfill.py --list active  --csv ActiveExport.csv            # dry run, free
+   python pending_backfill.py --list pending --csv PendingExport.csv           # dry run, free
+   python pending_backfill.py --list pending --csv PendingExport.csv --commit  # PAID
    ```
-7. Optional: `GET /admin/recheck-pending?token=EXPORT_TOKEN` runs the daily
-   MLS re-check immediately. Results appear in Railway's logs.
+5. `GET /admin/recheck-pending?token=EXPORT_TOKEN` runs the daily MLS
+   re-check immediately. Results appear in Railway's logs.
 
-Tests: `python tests/test_mls_chain.py` and `python tests/test_flows.py`.
-They run offline, using an in-memory stand-in for Supabase and the two APIs.
+Test a webhook URL and secret without spending anything: send an empty body.
+The response should be `{"detail":"No RadarID in payload"}`.
+```
+curl.exe -s -X POST "https://san-diego-flips-production.up.railway.app/webhook/propertyradar/active" -H "Authorization: Bearer YOUR_SECRET" -H "Content-Type: application/json" -d "{}"
+```
+
+Tests (offline, using an in-memory stand-in for Supabase and both APIs):
+`python tests/test_mls_chain.py` and `python tests/test_flows.py`.
